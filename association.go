@@ -544,7 +544,7 @@ func (c *Config) applyDefaults() {
 		c.MTU = initialMTU
 	}
 	if !c.enableInterleavingSet {
-		c.enableInterleaving = true
+		c.enableInterleaving = InterleavingByDefault
 	}
 	if c.interleaving == nil {
 		c.interleaving = &interleavingSettings{}
@@ -3707,6 +3707,7 @@ func (a *Association) resetStreamsIfAny(resetRequest *paramOutgoingResetRequest)
 			a.lock.Lock()
 			a.log.Debugf("[%s] deleting stream %d", a.name, id)
 			delete(a.streams, s.streamIdentifier)
+			a.pendingQueue.forgetPriority(s.streamIdentifier)
 		}
 		delete(a.reconfigRequests, resetRequest.reconfigRequestSequenceNumber)
 	} else {
@@ -3770,6 +3771,7 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 ) ([]*chunkPayloadData, []uint16) {
 	chunks := []*chunkPayloadData{}
 	var sisToReset []uint16 // stream indentifiers to reset
+	var popped uint32
 
 	// track current packet size for MTU bundling so budgeting is accurate.
 	bytesInPacket := 0
@@ -3843,6 +3845,9 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 			a.movePendingDataChunkToInflightQueue(chunkPayload)
 			chunks = append(chunks, chunkPayload)
 			bytesInPacket += chunkBytes
+			if popped += dataLen; a.pickedEnough(popped) {
+				break
+			}
 		}
 
 		// allow one DATA chunk if nothing is inflight to the receiver.
@@ -3868,6 +3873,53 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 	}
 
 	return chunks, sisToReset
+}
+
+// InterleavingByDefault is whether an association offers RFC 8260 user
+// message interleaving (I-DATA) when its config does not say
+// (WithEnableInterleaving). Browsers do not take it (Chrome's dcSCTP only
+// behind a field trial), so with pion on both ends set it false to send
+// as to a browser.
+var InterleavingByDefault = true //nolint:gochecknoglobals
+
+// scheduledBurst is the most popPendingDataChunksToSend picks at once when
+// streams have priorities (SetStreamPriority).
+const scheduledBurst = 12 * 1024
+
+// pickedEnough tells popPendingDataChunksToSend to stop at popped bytes
+// when streams have priorities: what is picked waits for the writes before
+// it (the socket below may hold them back), and a message of a stream
+// that goes first may come meanwhile. The write loop then comes back at
+// once for the rest.
+// The caller should hold the lock.
+func (a *Association) pickedEnough(popped uint32) bool {
+	if !a.pendingQueue.prioritized() || popped < scheduledBurst {
+		return false
+	}
+	if a.pendingQueue.size() > 0 {
+		a.awakeWriteLoop()
+	}
+
+	return true
+}
+
+// SetStreamPriority makes the association send the messages queued on its
+// streams by priority rather than in the order written, from now on: those
+// of a stream of a lower level go first; streams of one level share by
+// weight (weighted fair queueing; weight 0 is taken for 1). A stream
+// without a priority is at level 1, weight 1.
+//
+// Without I-DATA (browsers do not negotiate it) it applies to ordered
+// messages: a message is still sent whole before another starts, a
+// stream's messages in the order written, and unordered ones still go
+// first. With I-DATA and the built-in weighted fair queueing scheduler
+// (the default) it applies to all chunks, which interleave across streams;
+// other schedulers ignore it.
+func (a *Association) SetStreamPriority(streamIdentifier uint16, level uint8, weight uint16) {
+	a.lock.Lock()
+	defer a.lock.Unlock()
+
+	a.pendingQueue.setPriority(streamIdentifier, streamPriority{level: level, weight: weight})
 }
 
 // bundleDataChunksIntoPackets packs DATA chunks into packets. It tries to bundle

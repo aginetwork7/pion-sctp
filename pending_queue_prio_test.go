@@ -1,0 +1,189 @@
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
+// SPDX-License-Identifier: MIT
+
+package sctp
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// pushMsg queues a message of n fragments of size bytes on stream sid,
+// with its stream sequence number ssn.
+func pushMsg(q *pendingQueue, sid, ssn uint16, n, size int) {
+	for i := range n {
+		q.push(&chunkPayloadData{
+			streamIdentifier:     sid,
+			streamSequenceNumber: ssn,
+			beginningFragment:    i == 0,
+			endingFragment:       i == n-1,
+			userData:             make([]byte, size),
+		})
+	}
+}
+
+// drain pops everything as the association does (peek, then pop it) and
+// checks a stream's messages go in order, and, unless interleaved, that a
+// message's fragments go one after another. It returns the streams of the
+// messages in the order they began.
+func drain(t *testing.T, queue *pendingQueue, interleaved bool) []uint16 {
+	t.Helper()
+	var order []uint16
+	last := map[uint16]int{}
+	var in *chunkPayloadData
+	for queue.size() > 0 {
+		chunk := queue.peek()
+		require.NotNil(t, chunk, "peek nil with chunks queued")
+		if !interleaved && in != nil {
+			require.Equal(t, in.streamIdentifier, chunk.streamIdentifier, "a stream cut into another's message")
+		}
+		require.NoError(t, queue.pop(chunk))
+		if chunk.beginningFragment {
+			if prev, ok := last[chunk.streamIdentifier]; ok {
+				require.Equal(t, prev+1, int(chunk.streamSequenceNumber), "stream %d out of order", chunk.streamIdentifier)
+			}
+			last[chunk.streamIdentifier] = int(chunk.streamSequenceNumber)
+			order = append(order, chunk.streamIdentifier)
+		}
+		in = chunk
+		if chunk.endingFragment {
+			in = nil
+		}
+	}
+	require.Zero(t, queue.getNumBytes())
+
+	return order
+}
+
+// newModeQueue is a pending queue sending messages whole (DATA), or chunks
+// interleaved (I-DATA) by the built-in weighted fair queueing.
+func newModeQueue(t *testing.T, interleaved bool) *pendingQueue {
+	t.Helper()
+	queue := newPendingQueue(func() InterleavingStreamScheduler {
+		return newWeightedFairQueueingPendingQueuePolicy(nil)
+	})
+	require.NoError(t, queue.setInterleaving(interleaved))
+
+	return queue
+}
+
+func forModes(t *testing.T, test func(t *testing.T, interleaved bool)) {
+	t.Helper()
+	for _, interleaved := range []bool{false, true} {
+		name := "data"
+		if interleaved {
+			name = "idata"
+		}
+		t.Run(name, func(t *testing.T) { test(t, interleaved) })
+	}
+}
+
+// popN pops n chunks, as the association sends them.
+func popN(t *testing.T, queue *pendingQueue, n int) {
+	t.Helper()
+	for range n {
+		require.NoError(t, queue.pop(queue.peek()))
+	}
+}
+
+func TestPendingQueueFIFOWithoutPriority(t *testing.T) {
+	queue := newPendingQueue(nil)
+	pushMsg(queue, 1, 0, 3, 100)
+	pushMsg(queue, 2, 0, 1, 100)
+	pushMsg(queue, 1, 1, 2, 100)
+	assert.Equal(t, []uint16{1, 2, 1}, drain(t, queue, false))
+	assert.False(t, queue.prioritized())
+}
+
+func TestPendingQueueLevelFirst(t *testing.T) {
+	forModes(t, func(t *testing.T, interleaved bool) {
+		t.Helper()
+		queue := newModeQueue(t, interleaved)
+		queue.setPriority(5, streamPriority{level: 1, weight: 1}) // a download
+		queue.setPriority(0, streamPriority{level: 0, weight: 1}) // replies
+		for i := range uint16(4) {
+			pushMsg(queue, 5, i, 12, 1200)
+		}
+		pushMsg(queue, 0, 0, 1, 200)
+		assert.Equal(t, uint16(0), drain(t, queue, interleaved)[0], "the reply did not go first")
+	})
+}
+
+// A reply queued while a download's message is half sent waits for that
+// message only without I-DATA, for nothing with it.
+func TestPendingQueueReplyDuringMessage(t *testing.T) {
+	forModes(t, func(t *testing.T, interleaved bool) {
+		t.Helper()
+		queue := newModeQueue(t, interleaved)
+		queue.setPriority(0, streamPriority{level: 0, weight: 1})
+		for i := range uint16(3) {
+			pushMsg(queue, 5, i, 12, 1200)
+		}
+		popN(t, queue, 5) // half of the first download message
+		pushMsg(queue, 0, 0, 1, 200)
+		next := queue.peek()
+		if interleaved {
+			assert.Equal(t, uint16(0), next.streamIdentifier, "the reply did not cut into the download's message")
+		} else {
+			assert.Equal(t, uint16(5), next.streamIdentifier, "the download's message was not finished first")
+			assert.False(t, next.beginningFragment, "the download's message was not finished first")
+		}
+		assert.Equal(t, uint16(0), drain(t, queue, interleaved)[0], "the reply's message did not go next")
+	})
+}
+
+func TestPendingQueueWeights(t *testing.T) {
+	forModes(t, func(t *testing.T, interleaved bool) {
+		t.Helper()
+		queue := newModeQueue(t, interleaved)
+		queue.setPriority(1, streamPriority{level: 1, weight: 8})
+		queue.setPriority(2, streamPriority{level: 1, weight: 1})
+		for i := range uint16(90) {
+			pushMsg(queue, 1, i, 1, 1000)
+			pushMsg(queue, 2, i, 1, 1000)
+		}
+		n1 := 0
+		for _, s := range drain(t, queue, interleaved)[:90] {
+			if s == 1 {
+				n1++
+			}
+		}
+		assert.InDelta(t, 80, n1, 4, "stream 1's share of the first 90 messages") // 8/9 of 90
+	})
+}
+
+// Priorities set with ordered chunks queued, one message half sent: the
+// message is finished first, the streams keep their order.
+func TestPendingQueueSetPriorityMidMessage(t *testing.T) {
+	queue := newPendingQueue(nil)
+	pushMsg(queue, 5, 0, 4, 100)
+	pushMsg(queue, 7, 0, 1, 100)
+	pushMsg(queue, 5, 1, 2, 100)
+	popN(t, queue, 1)
+	queue.setPriority(7, streamPriority{level: 0, weight: 1})
+	next := queue.peek()
+	assert.Equal(t, uint16(5), next.streamIdentifier, "5's message was not finished first")
+	assert.False(t, next.beginningFragment, "5's message was not finished first")
+	// The messages begun in drain: 7's (first now), then 5's second.
+	assert.Equal(t, []uint16{7, 5}, drain(t, queue, false))
+}
+
+// Priorities set before I-DATA is negotiated are set again on the
+// interleaving scheduler; a reset stream's is dropped.
+func TestPendingQueuePriorityAcrossInterleaving(t *testing.T) {
+	queue := newPendingQueue(func() InterleavingStreamScheduler {
+		return newWeightedFairQueueingPendingQueuePolicy(nil)
+	})
+	queue.setPriority(0, streamPriority{level: 0, weight: 1})
+	require.NoError(t, queue.setInterleaving(true))
+	pushMsg(queue, 5, 0, 12, 1200)
+	pushMsg(queue, 0, 0, 1, 200)
+	assert.Equal(t, uint16(0), drain(t, queue, true)[0], "the reply did not go first")
+	queue.forgetPriority(0)
+	assert.False(t, queue.prioritized())
+
+	var none *pendingQueue
+	none.forgetPriority(0) // an association made without a queue (tests)
+}

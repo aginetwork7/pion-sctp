@@ -705,6 +705,42 @@ func (a *Association) notifyBlockWritable() {
 	}
 }
 
+// scheduledBurst is the most popPendingDataChunksToSend picks at once when
+// streams are scheduled (SetStreamPriority).
+const scheduledBurst = 12 * 1024
+
+// pickedEnough tells popPendingDataChunksToSend to stop at popped bytes
+// when streams are scheduled: what is picked waits for the writes before
+// it (the socket below may hold them back), and a message of a stream
+// that goes first may come meanwhile. The write loop then comes back at
+// once for the rest.
+// The caller should hold the lock.
+func (a *Association) pickedEnough(popped uint32) bool {
+	if a.pendingQueue.streams == nil || popped < scheduledBurst {
+		return false
+	}
+	if a.pendingQueue.size() > 0 {
+		a.awakeWriteLoop()
+	}
+
+	return true
+}
+
+// SetStreamPriority makes the association send the ordered messages queued
+// on its streams by priority rather than in the order they were written,
+// from now on: those of a stream of a lower level go first; streams of one
+// level share what is sent by weight (weighted fair queueing over message
+// bytes; weight 0 is taken for 1). A stream without a priority is at level
+// 1, weight 1. A message is still sent whole before another starts (no
+// I-DATA), and a stream's messages in the order written. Unordered
+// messages still go before ordered ones.
+func (a *Association) SetStreamPriority(streamIdentifier uint16, level uint8, weight uint16) {
+	a.lock.Lock()
+	defer a.lock.Unlock()
+
+	a.pendingQueue.setPriority(streamIdentifier, streamPriority{level: level, weight: weight})
+}
+
 // unregisterStream un-registers a stream from the association
 // The caller should hold the association write lock.
 func (a *Association) unregisterStream(s *Stream, err error) {
@@ -2345,6 +2381,7 @@ func (a *Association) resetStreamsIfAny(resetRequest *paramOutgoingResetRequest)
 			a.lock.Lock()
 			a.log.Debugf("[%s] deleting stream %d", a.name, id)
 			delete(a.streams, s.streamIdentifier)
+			a.pendingQueue.forgetPriority(s.streamIdentifier)
 		}
 		delete(a.reconfigRequests, resetRequest.reconfigRequestSequenceNumber)
 	} else {
@@ -2404,6 +2441,7 @@ func (a *Association) movePendingDataChunkToInflightQueue(chunkPayload *chunkPay
 func (a *Association) popPendingDataChunksToSend() ([]*chunkPayloadData, []uint16) {
 	chunks := []*chunkPayloadData{}
 	var sisToReset []uint16 // stream identifieres to reset
+	var popped uint32
 
 	if a.pendingQueue.size() > 0 { //nolint:nestif
 		// RFC 4960 sec 6.1.  Transmission of DATA Chunks
@@ -2443,6 +2481,10 @@ func (a *Association) popPendingDataChunksToSend() ([]*chunkPayloadData, []uint1
 
 			a.movePendingDataChunkToInflightQueue(chunkPayload)
 			chunks = append(chunks, chunkPayload)
+
+			if popped += dataLen; a.pickedEnough(popped) {
+				break
+			}
 		}
 
 		// the data sender can always have one DATA chunk in flight to the receiver

@@ -19,15 +19,62 @@ on:
   pull_request:
 
 jobs:
+  # aginetwork7 fork: pion's test.reusable.yml ends with a Codecov upload
+  # that fails the job without the CODECOV_TOKEN secret, which this fork
+  # does not have. The same steps here, without the upload.
   test:
-    uses: pion/.goassets/.github/workflows/test.reusable.yml@main
+    runs-on: ubuntu-26.04
     strategy:
       matrix:
         go: ["1.27", "1.26"] # auto-update/supported-go-version-list
       fail-fast: false
-    with:
-      go-version: ${{ matrix.go }}
-    secrets: inherit
+    name: Go ${{ matrix.go }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/go/bin
+            ~/.cache
+          key: ${{ runner.os }}-amd64-go-${{ hashFiles('**/go.sum') }}
+          restore-keys: ${{ runner.os }}-amd64-go-
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+
+      - name: Setup go-acc
+        run: go install github.com/ory/go-acc@latest
+
+      - name: Run pre test hook
+        run: |
+          if [ -f .github/.ci.conf ]; then . .github/.ci.conf; fi
+          if [ -n "${PRE_TEST_HOOK}" ]; then ${PRE_TEST_HOOK}; fi
+
+      - name: Run test
+        run: |
+          if [ -f .github/.ci.conf ]; then . .github/.ci.conf; fi
+
+          set -euo pipefail
+          go-acc -o cover.out ./... -- -bench=. -v -race 2>&1 | tee /tmp/gotest.log
+
+      - name: Run post test hook
+        run: |
+          if [ -f .github/.ci.conf ]; then . .github/.ci.conf; fi
+          if [ -n "${POST_TEST_HOOK}" ]; then ${POST_TEST_HOOK}; fi
+
+      - name: Upload test log
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: test-log-${{ matrix.go }}
+          path: /tmp/gotest.log
+          if-no-files-found: error
 
   test-i386:
     uses: pion/.goassets/.github/workflows/test-i386.reusable.yml@main

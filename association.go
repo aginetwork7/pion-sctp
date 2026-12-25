@@ -2290,8 +2290,13 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 			stream.readErr = io.EOF
 			stream.readNotifier.Broadcast()
 			delete(a.streams, sid)
+			a.pendingQueue.forgetPriority(sid)
 		}
 		stream.lock.Unlock()
+	}
+	// The streams still open keep their priorities.
+	for sid, prio := range a.pendingQueue.prio {
+		pending.setPriority(sid, prio)
 	}
 
 	a.unblockPendingWrites()
@@ -3938,6 +3943,7 @@ func (a *Association) resetStreamsIfAny(resetRequest *paramOutgoingResetRequest)
 			a.lock.Lock()
 			a.log.Debugf("[%s] deleting stream %d", a.name, id)
 			delete(a.streams, s.streamIdentifier)
+			a.pendingQueue.forgetPriority(s.streamIdentifier)
 		}
 		delete(a.reconfigRequests, resetRequest.reconfigRequestSequenceNumber)
 	} else {
@@ -4001,6 +4007,7 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 ) ([]*chunkPayloadData, []uint16) {
 	chunks := []*chunkPayloadData{}
 	var sisToReset []uint16 // stream indentifiers to reset
+	var pickedBytes uint32
 
 	// track current packet size for MTU bundling so budgeting is accurate.
 	bytesInPacket := 0
@@ -4074,6 +4081,14 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 			a.movePendingDataChunkToInflightQueue(chunkPayload)
 			chunks = append(chunks, chunkPayload)
 			bytesInPacket += chunkBytes
+			pickedBytes += dataLen
+			if a.burstPicked(pickedBytes) {
+				if a.pendingQueue.size() > 0 {
+					a.awakeWriteLoop() // for the rest
+				}
+
+				break
+			}
 		}
 
 		// allow one DATA chunk if nothing is inflight to the receiver.
@@ -4099,6 +4114,45 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 	}
 
 	return chunks, sisToReset
+}
+
+// scheduledBurst is how many bytes popPendingDataChunksToSend picks at once
+// when streams have priorities (SetStreamPriority); the chunk that reaches
+// it is the last. It is ten packets or so: few enough to be written in
+// about 0.1 s at 1 Mbps, enough that waking the write loop for each burst
+// costs little.
+const scheduledBurst = 12 * 1024
+
+// burstPicked reports whether popPendingDataChunksToSend, having picked
+// pickedBytes, stops for now. Chunks that were picked can no longer be
+// overtaken. When the connection below holds writes back, a congestion
+// window's worth of them would delay a message of a lower level, queued
+// just after, by all the time it takes to write them; with priorities only
+// a burst is picked at a time.
+// The caller should hold the lock.
+func (a *Association) burstPicked(pickedBytes uint32) bool {
+	return pickedBytes >= scheduledBurst && a.pendingQueue.prioritized()
+}
+
+// SetStreamPriority makes the association send the messages queued on its
+// streams by priority instead of in the order they were written, from now
+// on. Streams of level 0 go first, then those of level 1, and so on. Streams
+// of the same level share by weight (weighted fair queueing); a weight of 0
+// counts as 1. A stream that was given no priority is at level 1, with
+// weight 1, or with I-DATA the weight configured for it
+// (WithInterleavingWeightedFairQueueingWeight).
+//
+// Without I-DATA (browsers do not negotiate it) this applies to ordered
+// messages: a message is still sent whole before another starts, a
+// stream's messages go in the order they were written, and unordered ones
+// still go first. With I-DATA and the built-in weighted fair queueing
+// scheduler (the default) it applies to all chunks, which interleave across
+// streams. Other schedulers do not support it: with them it has no effect.
+func (a *Association) SetStreamPriority(streamIdentifier uint16, level uint8, weight uint16) {
+	a.lock.Lock()
+	defer a.lock.Unlock()
+
+	a.pendingQueue.setPriority(streamIdentifier, streamPriority{level: level, weight: weight})
 }
 
 // bundleDataChunksIntoPackets packs DATA chunks into packets. It tries to bundle

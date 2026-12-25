@@ -4007,7 +4007,7 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 ) ([]*chunkPayloadData, []uint16) {
 	chunks := []*chunkPayloadData{}
 	var sisToReset []uint16 // stream indentifiers to reset
-	var popped uint32
+	var pickedBytes uint32
 
 	// track current packet size for MTU bundling so budgeting is accurate.
 	bytesInPacket := 0
@@ -4081,7 +4081,12 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 			a.movePendingDataChunkToInflightQueue(chunkPayload)
 			chunks = append(chunks, chunkPayload)
 			bytesInPacket += chunkBytes
-			if popped += dataLen; a.pickedEnough(popped) {
+			pickedBytes += dataLen
+			if a.burstPicked(pickedBytes) {
+				if a.pendingQueue.size() > 0 {
+					a.awakeWriteLoop() // for the rest
+				}
+
 				break
 			}
 		}
@@ -4111,46 +4116,48 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 	return chunks, sisToReset
 }
 
-// InterleavingByDefault is whether an association offers RFC 8260 user
-// message interleaving (I-DATA) when its config does not say
-// (WithEnableInterleaving). Browsers do not take it (Chrome's dcSCTP only
-// behind a field trial), so with pion on both ends set it false to send
-// as to a browser.
+// InterleavingByDefault is the default of WithEnableInterleaving: whether
+// an association offers its peer RFC 8260 user message interleaving
+// (I-DATA). Browsers do not support it (Chrome only behind a field trial),
+// so a test whose two ends are both pion sets this to false to have them
+// send as they would to a browser.
+//
+// It is read, without synchronization, each time an association is created:
+// set it before creating any. Associations that exist keep what they have.
 var InterleavingByDefault = true //nolint:gochecknoglobals
 
-// scheduledBurst is the most popPendingDataChunksToSend picks at once when
-// streams have priorities (SetStreamPriority).
+// scheduledBurst is how many bytes popPendingDataChunksToSend picks at once
+// when streams have priorities (SetStreamPriority); the chunk that reaches
+// it is the last. It is ten packets or so: few enough to be written in
+// about 0.1 s at 1 Mbps, enough that waking the write loop for each burst
+// costs little.
 const scheduledBurst = 12 * 1024
 
-// pickedEnough tells popPendingDataChunksToSend to stop at popped bytes
-// when streams have priorities: what is picked waits for the writes before
-// it (the socket below may hold them back), and a message of a stream
-// that goes first may come meanwhile. The write loop then comes back at
-// once for the rest.
+// burstPicked reports whether popPendingDataChunksToSend, having picked
+// pickedBytes, stops for now. Chunks that were picked can no longer be
+// overtaken. When the connection below holds writes back, a congestion
+// window's worth of them would delay a message of a lower level, queued
+// just after, by all the time it takes to write them; with priorities only
+// a burst is picked at a time.
 // The caller should hold the lock.
-func (a *Association) pickedEnough(popped uint32) bool {
-	if !a.pendingQueue.prioritized() || popped < scheduledBurst {
-		return false
-	}
-	if a.pendingQueue.size() > 0 {
-		a.awakeWriteLoop()
-	}
-
-	return true
+func (a *Association) burstPicked(pickedBytes uint32) bool {
+	return pickedBytes >= scheduledBurst && a.pendingQueue.prioritized()
 }
 
 // SetStreamPriority makes the association send the messages queued on its
-// streams by priority rather than in the order written, from now on: those
-// of a stream of a lower level go first; streams of one level share by
-// weight (weighted fair queueing; weight 0 is taken for 1). A stream
-// without a priority is at level 1, weight 1.
+// streams by priority instead of in the order they were written, from now
+// on. Streams of level 0 go first, then those of level 1, and so on. Streams
+// of the same level share by weight (weighted fair queueing); a weight of 0
+// counts as 1. A stream that was given no priority is at level 1, with
+// weight 1, or with I-DATA the weight configured for it
+// (WithInterleavingWeightedFairQueueingWeight).
 //
-// Without I-DATA (browsers do not negotiate it) it applies to ordered
+// Without I-DATA (browsers do not negotiate it) this applies to ordered
 // messages: a message is still sent whole before another starts, a
-// stream's messages in the order written, and unordered ones still go
-// first. With I-DATA and the built-in weighted fair queueing scheduler
-// (the default) it applies to all chunks, which interleave across streams;
-// other schedulers ignore it.
+// stream's messages go in the order they were written, and unordered ones
+// still go first. With I-DATA and the built-in weighted fair queueing
+// scheduler (the default) it applies to all chunks, which interleave across
+// streams. Other schedulers do not support it: with them it has no effect.
 func (a *Association) SetStreamPriority(streamIdentifier uint16, level uint8, weight uint16) {
 	a.lock.Lock()
 	defer a.lock.Unlock()

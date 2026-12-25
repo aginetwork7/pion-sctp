@@ -72,8 +72,9 @@ type streamPriority struct {
 	weight uint16
 }
 
-// defaultStreamPriority is a stream's priority once some stream has one
-// and it has none.
+// defaultStreamPriority is the priority of a stream that was given none,
+// once some other stream was given one: it goes after the streams of
+// level 0.
 var defaultStreamPriority = streamPriority{level: 1, weight: 1} //nolint:gochecknoglobals
 
 // priorityPolicy is a pending queue policy that can send streams by
@@ -97,9 +98,10 @@ type messagePendingQueuePolicy struct {
 	streams   map[uint16]*pendingBaseQueue
 	selStream uint16
 	prio      map[uint16]streamPriority
-	finish    map[uint16]float64 // the last finish tag of each stream
-	head      map[uint16]float64 // the finish tag of each stream's first message, given as it got there
-	vtime     map[uint8]float64  // per level: the finish tag of the message last picked
+
+	streamFinish map[uint16]float64 // per stream: the finish tag of its message last picked
+	headFinish   map[uint16]float64 // per stream: the finish tag of its first message, once it has one
+	levelTime    map[uint8]float64  // per level, its virtual time: the finish tag of the message last picked
 }
 
 // setPriority schedules the ordered messages of stream id by prio from now
@@ -108,9 +110,9 @@ func (q *messagePendingQueuePolicy) setPriority(id uint16, prio streamPriority) 
 	if q.streams == nil {
 		q.streams = map[uint16]*pendingBaseQueue{}
 		q.prio = map[uint16]streamPriority{}
-		q.finish = map[uint16]float64{}
-		q.head = map[uint16]float64{}
-		q.vtime = map[uint8]float64{}
+		q.streamFinish = map[uint16]float64{}
+		q.headFinish = map[uint16]float64{}
+		q.levelTime = map[uint8]float64{}
 		if q.selected && !q.unorderedIsSelected {
 			if c := q.orderedQueue.get(0); c != nil {
 				q.selStream = c.streamIdentifier
@@ -124,12 +126,12 @@ func (q *messagePendingQueuePolicy) setPriority(id uint16, prio streamPriority) 
 	old := q.priority(id)
 	q.prio[id] = prio
 	if prio != old {
-		delete(q.head, id) // given by the old priority
+		delete(q.headFinish, id) // given by the old priority
 	}
 	if prio.level != old.level {
 		// In the old level's virtual time: kept, a stream that sent a lot
 		// there would wait until the new level has sent as much.
-		delete(q.finish, id)
+		delete(q.streamFinish, id)
 	}
 }
 
@@ -140,8 +142,8 @@ func (q *messagePendingQueuePolicy) forgetPriority(id uint16) {
 		return
 	}
 	delete(q.prio, id)
-	delete(q.finish, id)
-	delete(q.head, id)
+	delete(q.streamFinish, id)
+	delete(q.headFinish, id)
 }
 
 func (q *messagePendingQueuePolicy) streamQueue(id uint16) *pendingBaseQueue {
@@ -175,18 +177,19 @@ func messageLen(sq *pendingBaseQueue) int {
 	return n
 }
 
-// finishTag is the finish tag of the message that starts stream id's
-// queue: given once, as the message gets there (self-clocked fair
-// queueing), from the level's virtual time or the stream's last tag,
-// whichever is later.
-func (q *messagePendingQueuePolicy) finishTag(id uint16, sq *pendingBaseQueue) float64 {
-	if tag, ok := q.head[id]; ok {
+// headTag is the finish tag of the message that starts stream id's queue
+// (self-clocked fair queueing). The message is given it the first time it
+// is looked at there, by peek too, from the level's virtual time or the
+// stream's last tag, whichever is later, and keeps it until it is picked
+// or the stream's priority changes.
+func (q *messagePendingQueuePolicy) headTag(id uint16, sq *pendingBaseQueue) float64 {
+	if tag, ok := q.headFinish[id]; ok {
 		return tag
 	}
 	p := q.priority(id)
-	start := math.Max(q.finish[id], q.vtime[p.level])
+	start := math.Max(q.streamFinish[id], q.levelTime[p.level])
 	tag := start + float64(messageLen(sq))/float64(p.weight)
-	q.head[id] = tag
+	q.headFinish[id] = tag
 
 	return tag
 }
@@ -206,9 +209,8 @@ func (q *messagePendingQueuePolicy) next() (uint16, bool) {
 			continue
 		}
 		level := q.priority(id).level
-		tag := q.finishTag(id, sq)
-		if !found || level < bestLevel ||
-			(level == bestLevel && (tag < bestTag || (tag == bestTag && id < best))) {
+		tag := q.headTag(id, sq)
+		if !found || wfqBefore(level, tag, id, bestLevel, bestTag, best) {
 			best, bestLevel, bestTag, found = id, level, tag, true
 		}
 	}
@@ -299,7 +301,6 @@ func (q *messagePendingQueuePolicy) popSelected(chunkPayload *chunkPayloadData) 
 			return ErrUnexpectedChunkPoppedOrdered
 		}
 		popped = q.popStream(q.selStream)
-		err = ErrUnexpectedChunkPoppedOrdered
 	}
 	if popped != chunkPayload {
 		return err
@@ -334,12 +335,11 @@ func (q *messagePendingQueuePolicy) popNewSelection(chunkPayload *chunkPayloadDa
 		}
 		// The message is picked: its finish tag becomes the stream's and
 		// its level's virtual time.
-		tag := q.finishTag(id, sq)
-		q.finish[id] = tag
-		q.vtime[q.priority(id).level] = tag
-		delete(q.head, id)
+		tag := q.headTag(id, sq)
+		q.streamFinish[id] = tag
+		q.levelTime[q.priority(id).level] = tag
+		delete(q.headFinish, id)
 		popped = q.popStream(id)
-		err = ErrUnexpectedChunkPoppedOrdered
 		q.selStream = id
 	}
 	if popped != chunkPayload {
@@ -454,29 +454,29 @@ type weightedFairQueueingPendingQueuePolicy struct {
 	streamQueues   map[uint16]*pendingBaseQueue
 	streamFinish   map[uint16]float64
 	chunkFinish    map[*chunkPayloadData]float64
-	weights        map[uint16]uint16
+	weights        map[uint16]uint16 // as configured
 	virtualTime    float64
 	streamSelected bool
 	selectedStream uint16
 
-	// levels, set by setPriority: a stream of a lower level goes strictly
-	// first; each level keeps its own virtual time (levelTime). Without
-	// any, all streams are at one level and levelTime[0] is virtualTime.
-	levels    map[uint16]uint8
+	// prio, nil until setPriority: a stream of a lower level goes strictly
+	// first, and each level keeps its own virtual time (levelTime). Until
+	// then all streams are at one level, whose time is virtualTime.
+	prio      map[uint16]streamPriority
 	levelTime map[uint8]float64
 }
 
 // setPriority sets stream id's level and weight from now on; chunks queued
-// keep the finish tags they got, unless its level changes.
+// keep the finish tags they got, unless its level changes. The weight goes
+// before the one configured.
 func (q *weightedFairQueueingPendingQueuePolicy) setPriority(id uint16, prio streamPriority) {
-	if q.levels == nil {
+	if q.prio == nil {
 		// Streams without a priority go after level 0 from now on.
-		q.levels = map[uint16]uint8{}
+		q.prio = map[uint16]streamPriority{}
 		q.levelTime = map[uint8]float64{defaultStreamPriority.level: q.virtualTime}
 	}
 	old := q.level(id)
-	q.levels[id] = prio.level
-	q.weights[id] = prio.weight
+	q.prio[id] = prio
 	if prio.level != old {
 		q.retag(id)
 	}
@@ -494,35 +494,48 @@ func (q *weightedFairQueueingPendingQueuePolicy) retag(id uint16) {
 	}
 }
 
-// forgetPriority drops stream id's level and weight, which was reset.
+// forgetPriority drops the priority of stream id, a stream that was reset:
+// it is back at the default level and its configured weight.
 func (q *weightedFairQueueingPendingQueuePolicy) forgetPriority(id uint16) {
-	if q.levels == nil {
+	if q.prio == nil {
 		return
 	}
 	old := q.level(id)
-	delete(q.levels, id)
-	delete(q.weights, id)
+	delete(q.prio, id)
 	if q.level(id) != old {
 		q.retag(id)
 	}
 }
 
+// weight is stream id's weight: its priority's, else the one configured,
+// else 1.
+func (q *weightedFairQueueingPendingQueuePolicy) weight(id uint16) uint16 {
+	if p, ok := q.prio[id]; ok {
+		return p.weight
+	}
+	if w := q.weights[id]; w != 0 {
+		return w
+	}
+
+	return 1
+}
+
 // level is stream id's level: 0 until some priority is set, then the
 // default's for streams without one.
 func (q *weightedFairQueueingPendingQueuePolicy) level(id uint16) uint8 {
-	if q.levels == nil {
+	if q.prio == nil {
 		return 0
 	}
-	if l, ok := q.levels[id]; ok {
-		return l
+	if p, ok := q.prio[id]; ok {
+		return p.level
 	}
 
 	return defaultStreamPriority.level
 }
 
-// vtime is the virtual time of stream id's level.
-func (q *weightedFairQueueingPendingQueuePolicy) vtime(id uint16) float64 {
-	if q.levels == nil {
+// timeOf is the virtual time of stream id's level.
+func (q *weightedFairQueueingPendingQueuePolicy) timeOf(id uint16) float64 {
+	if q.prio == nil {
 		return q.virtualTime
 	}
 
@@ -536,7 +549,7 @@ func (q *weightedFairQueueingPendingQueuePolicy) Reset() {
 	q.virtualTime = 0
 	q.streamSelected = false
 	q.selectedStream = 0
-	if q.levels != nil {
+	if q.prio != nil {
 		q.levelTime = map[uint8]float64{}
 	}
 }
@@ -572,13 +585,8 @@ func (q *weightedFairQueueingPendingQueuePolicy) Push(chunk StreamSchedulerChunk
 // tag gives a chunk its finish tag, the last of its stream so far.
 func (q *weightedFairQueueingPendingQueuePolicy) tag(chunk *chunkPayloadData) {
 	streamID := chunk.streamIdentifier
-	weight := float64(q.weights[streamID])
-	if weight == 0 {
-		weight = 1
-	}
-
-	start := math.Max(q.vtime(streamID), q.streamFinish[streamID])
-	finish := start + (float64(len(chunk.userData)) / weight)
+	start := math.Max(q.timeOf(streamID), q.streamFinish[streamID])
+	finish := start + (float64(len(chunk.userData)) / float64(q.weight(streamID)))
 	q.streamFinish[streamID] = finish
 	q.chunkFinish[chunk] = finish
 }
@@ -619,8 +627,9 @@ func (q *weightedFairQueueingPendingQueuePolicy) Peek() StreamSchedulerChunk {
 	return selectedChunk
 }
 
-// wfqBefore: a chunk of stream id, level and finish tag goes before the
-// one picked so far: a lower level, then an earlier finish, then a lower id.
+// wfqBefore: a chunk or message of stream id, level and finish tag goes
+// before the one picked so far: a lower level, then an earlier finish, then
+// a lower id.
 func wfqBefore(level uint8, finish float64, id uint16, pickedLevel uint8, pickedFinish float64, picked uint16) bool {
 	if level != pickedLevel {
 		return level < pickedLevel
@@ -648,7 +657,7 @@ func (q *weightedFairQueueingPendingQueuePolicy) Pop(chunkPayload StreamSchedule
 	}
 
 	finish := q.chunkFinish[chunkPayload.chunkPayloadData()]
-	if q.levels != nil {
+	if q.prio != nil {
 		level := q.level(q.selectedStream)
 		q.levelTime[level] = math.Max(q.levelTime[level], finish)
 	}
@@ -704,9 +713,11 @@ func (q *pendingQueue) forgetPriority(id uint16) {
 	}
 }
 
-// prioritized: some stream was given a priority.
+// prioritized: some stream was given a priority, and the policy sends by it.
 func (q *pendingQueue) prioritized() bool {
-	return len(q.prio) > 0
+	_, ok := q.priorityPolicy()
+
+	return ok && len(q.prio) > 0
 }
 
 func (q *pendingQueue) priorityPolicy() (priorityPolicy, bool) {

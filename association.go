@@ -576,7 +576,7 @@ func (c *Config) applyDefaults() {
 		c.MTU = initialMTU
 	}
 	if !c.enableInterleavingSet {
-		c.enableInterleaving = InterleavingByDefault
+		c.enableInterleaving = true
 	}
 	if c.interleaving == nil {
 		c.interleaving = &interleavingSettings{}
@@ -4115,16 +4115,6 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 
 	return chunks, sisToReset
 }
-
-// InterleavingByDefault is the default of WithEnableInterleaving: whether
-// an association offers its peer RFC 8260 user message interleaving
-// (I-DATA). Browsers do not support it (Chrome only behind a field trial),
-// so a test whose two ends are both pion sets this to false to have them
-// send as they would to a browser.
-//
-// It is read, without synchronization, each time an association is created:
-// set it before creating any. Associations that exist keep what they have.
-var InterleavingByDefault = true //nolint:gochecknoglobals
 
 // scheduledBurst is how many bytes popPendingDataChunksToSend picks at once
 // when streams have priorities (SetStreamPriority); the chunk that reaches

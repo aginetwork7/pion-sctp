@@ -85,7 +85,7 @@ func WithEnableZeroChecksum(b bool) AssociationOption {
 }
 
 // WithEnableInterleaving sets whether the association should negotiate message interleaving.
-// By default this is InterleavingByDefault: true, unless changed.
+// By default this is true.
 func WithEnableInterleaving(b bool) AssociationOption {
 	return sharedOption(func(c *Config) error {
 		c.enableInterleaving = b

@@ -2290,8 +2290,13 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 			stream.readErr = io.EOF
 			stream.readNotifier.Broadcast()
 			delete(a.streams, sid)
+			a.pendingQueue.forgetPriority(sid)
 		}
 		stream.lock.Unlock()
+	}
+	// The streams still open keep their priorities.
+	for sid, prio := range a.pendingQueue.prio {
+		pending.setPriority(sid, prio)
 	}
 
 	a.unblockPendingWrites()

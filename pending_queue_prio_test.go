@@ -187,3 +187,118 @@ func TestPendingQueuePriorityAcrossInterleaving(t *testing.T) {
 	var none *pendingQueue
 	none.forgetPriority(0) // an association made without a queue (tests)
 }
+
+// A lower level goes strictly first, whatever the weights and sizes: its
+// large messages before the small ones of a level 1 stream of much weight,
+// which would go first by weight alone.
+func TestPendingQueueLevelStrict(t *testing.T) {
+	forModes(t, func(t *testing.T, interleaved bool) {
+		t.Helper()
+		queue := newModeQueue(t, interleaved)
+		queue.setPriority(0, streamPriority{level: 0, weight: 1})
+		queue.setPriority(5, streamPriority{level: 1, weight: 100})
+		for i := range uint16(4) {
+			pushMsg(queue, 5, i, 1, 100)
+		}
+		for i := range uint16(3) {
+			pushMsg(queue, 0, i, 12, 1200)
+		}
+		assert.Equal(t, []uint16{0, 0, 0, 5, 5, 5, 5}, drain(t, queue, interleaved))
+	})
+}
+
+// A stream's finish tag is in its level's virtual time. A stream that sent
+// a lot at one level and then goes at another, moved there or reset and its
+// id reused, shares the new level at once with the streams there.
+func TestPendingQueueChangeLevel(t *testing.T) {
+	const moved, peer = 1, 2
+	low, high := streamPriority{level: 1, weight: 1}, streamPriority{level: 0, weight: 1}
+	for _, tc := range []struct {
+		name   string
+		before *streamPriority // the moved stream's
+		change func(t *testing.T, queue *pendingQueue)
+	}{
+		{"moved", &low, func(*testing.T, *pendingQueue) {}},
+		{"moved with chunks queued", &low, func(_ *testing.T, queue *pendingQueue) {
+			pushMsg(queue, moved, 500, 3, 100)
+		}},
+		{"reused", &low, func(_ *testing.T, queue *pendingQueue) { queue.forgetPriority(moved) }},
+		{"reused, no priority before", nil, func(_ *testing.T, queue *pendingQueue) { queue.forgetPriority(moved) }},
+		// The peer closed the stream first: our reset marker goes after.
+		{"reused, reset marker sent last", &low, func(t *testing.T, queue *pendingQueue) {
+			t.Helper()
+			queue.forgetPriority(moved)
+			pushMsg(queue, moved, 0, 1, 0)
+			popN(t, queue, 1)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forModes(t, func(t *testing.T, interleaved bool) {
+				t.Helper()
+				queue := newModeQueue(t, interleaved)
+				queue.setPriority(peer, high)
+				if tc.before != nil {
+					queue.setPriority(moved, *tc.before)
+				}
+				for i := range uint16(500) {
+					pushMsg(queue, moved, i, 1, 1000)
+					popN(t, queue, 1)
+				}
+				tc.change(t, queue)
+				queue.setPriority(moved, high)
+				pushMsg(queue, moved, 501, 1, 100)
+				for i := range uint16(20) {
+					pushMsg(queue, peer, i, 1, 100)
+				}
+				var fromMoved int
+				for range 10 {
+					chunk := queue.peek()
+					if chunk.streamIdentifier == moved {
+						fromMoved++
+					}
+					require.NoError(t, queue.pop(chunk))
+				}
+				assert.NotZero(t, fromMoved, "the stream was kept waiting by its old level's tag")
+			})
+		})
+	}
+}
+
+// The other way: a stream reset after sending a lot at its level, back at
+// the default one, shares that at once with the streams there.
+func TestPendingQueueForgetLevel(t *testing.T) {
+	forModes(t, func(t *testing.T, interleaved bool) {
+		t.Helper()
+		queue := newModeQueue(t, interleaved)
+		queue.setPriority(1, streamPriority{level: 0, weight: 1})
+		queue.setPriority(3, streamPriority{level: 0, weight: 1}) // still by priority after
+		for i := range uint16(500) {
+			pushMsg(queue, 1, i, 1, 1000)
+			popN(t, queue, 1)
+		}
+		queue.forgetPriority(1)
+		for i := range uint16(20) {
+			pushMsg(queue, 1, 500+i, 1, 1000)
+			pushMsg(queue, 2, i, 1, 1000)
+		}
+		n1 := 0
+		for _, s := range drain(t, queue, interleaved)[:20] {
+			if s == 1 {
+				n1++
+			}
+		}
+		assert.InDelta(t, 10, n1, 1, "stream 1's share of the first 20 messages")
+	})
+}
+
+// A weight set anew holds for the message at the head of the queue too.
+func TestPendingQueueReweighHead(t *testing.T) {
+	queue := newPendingQueue(nil)
+	queue.setPriority(1, streamPriority{level: 1, weight: 1})
+	queue.setPriority(2, streamPriority{level: 1, weight: 2})
+	pushMsg(queue, 1, 0, 1, 1000)
+	pushMsg(queue, 2, 0, 1, 1000)
+	require.Equal(t, uint16(2), queue.peek().streamIdentifier)
+	queue.setPriority(1, streamPriority{level: 1, weight: 10})
+	assert.Equal(t, []uint16{1, 2}, drain(t, queue, false))
+}

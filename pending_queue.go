@@ -103,7 +103,7 @@ type messagePendingQueuePolicy struct {
 }
 
 // setPriority schedules the ordered messages of stream id by prio from now
-// on; the chunks queued so far keep their order within each stream.
+// on, those queued too; they keep their order within the stream.
 func (q *messagePendingQueuePolicy) setPriority(id uint16, prio streamPriority) {
 	if q.streams == nil {
 		q.streams = map[uint16]*pendingBaseQueue{}
@@ -121,7 +121,16 @@ func (q *messagePendingQueuePolicy) setPriority(id uint16, prio streamPriority) 
 		}
 		q.orderedQueue = nil
 	}
+	old := q.priority(id)
 	q.prio[id] = prio
+	if prio != old {
+		delete(q.head, id) // given by the old priority
+	}
+	if prio.level != old.level {
+		// In the old level's virtual time: kept, a stream that sent a lot
+		// there would wait until the new level has sent as much.
+		delete(q.finish, id)
+	}
 }
 
 // forgetPriority drops what is kept for stream id, which was reset: its id
@@ -458,15 +467,31 @@ type weightedFairQueueingPendingQueuePolicy struct {
 }
 
 // setPriority sets stream id's level and weight from now on; chunks queued
-// keep the finish tags they got.
+// keep the finish tags they got, unless its level changes.
 func (q *weightedFairQueueingPendingQueuePolicy) setPriority(id uint16, prio streamPriority) {
 	if q.levels == nil {
 		// Streams without a priority go after level 0 from now on.
 		q.levels = map[uint16]uint8{}
 		q.levelTime = map[uint8]float64{defaultStreamPriority.level: q.virtualTime}
 	}
+	old := q.level(id)
 	q.levels[id] = prio.level
 	q.weights[id] = prio.weight
+	if prio.level != old {
+		q.retag(id)
+	}
+}
+
+// retag gives stream id, whose level changed, its finish tags anew. The
+// ones it has are in the old level's virtual time: kept, a stream that sent
+// a lot there would wait until the new level has sent as much.
+func (q *weightedFairQueueingPendingQueuePolicy) retag(id uint16) {
+	delete(q.streamFinish, id)
+	if streamQueue := q.streamQueues[id]; streamQueue != nil {
+		for _, c := range streamQueue.queue {
+			q.tag(c)
+		}
+	}
 }
 
 // forgetPriority drops stream id's level and weight, which was reset.
@@ -474,8 +499,12 @@ func (q *weightedFairQueueingPendingQueuePolicy) forgetPriority(id uint16) {
 	if q.levels == nil {
 		return
 	}
+	old := q.level(id)
 	delete(q.levels, id)
 	delete(q.weights, id)
+	if q.level(id) != old {
+		q.retag(id)
+	}
 }
 
 // level is stream id's level: 0 until some priority is set, then the
@@ -536,16 +565,22 @@ func (q *weightedFairQueueingPendingQueuePolicy) Push(chunk StreamSchedulerChunk
 		q.streamQueues[streamID] = streamQueue
 	}
 
+	q.tag(chunk.chunkPayloadData())
+	streamQueue.push(chunk.chunkPayloadData())
+}
+
+// tag gives a chunk its finish tag, the last of its stream so far.
+func (q *weightedFairQueueingPendingQueuePolicy) tag(chunk *chunkPayloadData) {
+	streamID := chunk.streamIdentifier
 	weight := float64(q.weights[streamID])
 	if weight == 0 {
 		weight = 1
 	}
 
 	start := math.Max(q.vtime(streamID), q.streamFinish[streamID])
-	finish := start + (float64(chunk.UserDataLen()) / weight)
+	finish := start + (float64(len(chunk.userData)) / weight)
 	q.streamFinish[streamID] = finish
-	q.chunkFinish[chunk.chunkPayloadData()] = finish
-	streamQueue.push(chunk.chunkPayloadData())
+	q.chunkFinish[chunk] = finish
 }
 
 func (q *weightedFairQueueingPendingQueuePolicy) Peek() StreamSchedulerChunk {
